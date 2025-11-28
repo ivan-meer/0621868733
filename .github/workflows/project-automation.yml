@@ -1,0 +1,125 @@
+name: "🤖 Project Board Automation"
+
+on:
+  issues:
+    types: [opened, labeled, closed, reopened]
+  pull_request:
+    types: [opened, closed, reopened]
+
+env:
+  # USER-CONFIGURABLE: This must be set manually by the project owner.
+  # See docs/SETUP_PROJECT_BOARD.md for instructions.
+  PROJECT_NUMBER: 1
+  # The "Status" field name in your project board.
+  STATUS_FIELD_NAME: "Status"
+
+jobs:
+  automate-project-board:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Get Project Data"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Get the Project's GraphQL ID and the ID of the "Status" field.
+          # This is done dynamically to make the workflow more robust.
+          project_data_json=$(gh api graphql -f query='
+            query($owner: String!, $repo: String!, $project_number: Int!) {
+              repository(owner: $owner, name: $repo) {
+                projectV2(number: $project_number) {
+                  id
+                  fields(first: 20) {
+                    nodes {
+                      ... on ProjectV2SingleSelectField {
+                        id
+                        name
+                        options {
+                          id
+                          name
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }' -f owner='${{ github.repository_owner }}' -f repo='${{ github.event.repository.name }}' -f project_number=${{ env.PROJECT_NUMBER }}
+          )
+
+          project_id=$(echo "$project_data_json" | jq -r '.data.repository.projectV2.id')
+          status_field_id=$(echo "$project_data_json" | jq -r --arg field_name "$STATUS_FIELD_NAME" '.data.repository.projectV2.fields.nodes[] | select(.name == $field_name) | .id')
+
+          # Get the IDs for each status option (column).
+          backlog_option_id=$(echo "$project_data_json" | jq -r --arg field_name "$STATUS_FIELD_NAME" '.data.repository.projectV2.fields.nodes[] | select(.name == $field_name) | .options[] | select(.name == "Backlog") | .id')
+          spec_option_id=$(echo "$project_data_json" | jq -r --arg field_name "$STATUS_FIELD_NAME" '.data.repository.projectV2.fields.nodes[] | select(.name == $field_name) | .options[] | select(.name == "Specification") | .id')
+          review_option_id=$(echo "$project_data_json" | jq -r --arg field_name "$STATUS_FIELD_NAME" '.data.repository.projectV2.fields.nodes[] | select(.name == $field_name) | .options[] | select(.name == "Review") | .id')
+          done_option_id=$(echo "$project_data_json" | jq -r --arg field_name "$STATUS_FIELD_NAME" '.data.repository.projectV2.fields.nodes[] | select(.name == $field_name) | .options[] | select(.name == "Done") | .id')
+
+          echo "PROJECT_ID=$project_id" >> $GITHUB_ENV
+          echo "STATUS_FIELD_ID=$status_field_id" >> $GITHUB_ENV
+          echo "BACKLOG_OPTION_ID=$backlog_option_id" >> $GITHUB_ENV
+          echo "SPEC_OPTION_ID=$spec_option_id" >> $GITHUB_ENV
+          echo "REVIEW_OPTION_ID=$review_option_id" >> $GITHUB_ENV
+          echo "DONE_OPTION_ID=$done_option_id" >> $GITHUB_ENV
+
+      - name: "Add new or reopened items to project"
+        id: add-to-project
+        if: github.event.action == 'opened' || github.event.action == 'reopened'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONTENT_ID: ${{ github.event.issue.node_id || github.event.pull_request.node_id }}
+        run: |
+          # Add the item to the project.
+          item_id=$(gh api graphql -f query='
+            mutation($project:ID!, $content:ID!) {
+              addProjectV2ItemById(input: {projectId: $project, contentId: $content}) { item { id } }
+            }' -f project="$PROJECT_ID" -f content="$CONTENT_ID" | jq -r '.data.addProjectV2ItemById.item.id')
+
+          echo "ITEM_ID=$item_id" >> $GITHUB_ENV
+
+      - name: "Set status for new/reopened items"
+        if: steps.add-to-project.outputs.item_id
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ITEM_ID: ${{ steps.add-to-project.outputs.item_id }}
+        run: |
+          # Default to Backlog for issues.
+          status_option_id="$BACKLOG_OPTION_ID"
+          # Use Review for pull requests.
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            status_option_id="$REVIEW_OPTION_ID"
+          fi
+
+          # Update the status field.
+          gh api graphql -f query='
+            mutation ($project: ID!, $item: ID!, $status_field: ID!, $status_value: String!) {
+              updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $status_field, value: { singleSelectOptionId: $status_value }}) { projectV2Item { id } }
+            }' -f project="$PROJECT_ID" -f item="$ITEM_ID" -f status_field="$STATUS_FIELD_ID" -f status_value="$status_option_id"
+
+      - name: "Handle Labeled Issue"
+        if: github.event.action == 'labeled' && github.event.label.name == 'specification'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ITEM_NODE_ID: ${{ github.event.issue.node_id }}
+        run: |
+          # Find the project item ID from the issue node ID.
+          item_id=$(gh project item-list ${{ env.PROJECT_NUMBER }} --owner ${{ github.repository_owner }} --query ".items[] | select(.content.id == \"$ITEM_NODE_ID\") | .id" --format=json | jq -r '.[0]')
+
+          # Update the status to "Specification".
+          gh api graphql -f query='
+            mutation ($project: ID!, $item: ID!, $status_field: ID!, $status_value: String!) {
+              updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $status_field, value: { singleSelectOptionId: $status_value }}) { projectV2Item { id } }
+            }' -f project="$PROJECT_ID" -f item="$item_id" -f status_field="$STATUS_FIELD_ID" -f status_value="$SPEC_OPTION_ID"
+
+      - name: "Handle Merged PR or Closed Issue"
+        if: (github.event.action == 'closed' && github.event.pull_request.merged == true) || (github.event_name == 'issues' && github.event.action == 'closed')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ITEM_NODE_ID: ${{ github.event.issue.node_id || github.event.pull_request.node_id }}
+        run: |
+          item_id=$(gh project item-list ${{ env.PROJECT_NUMBER }} --owner ${{ github.repository_owner }} --query ".items[] | select(.content.id == \"$ITEM_NODE_ID\") | .id" --format=json | jq -r '.[0]')
+
+          # Update the status to "Done".
+          gh api graphql -f query='
+            mutation ($project: ID!, $item: ID!, $status_field: ID!, $status_value: String!) {
+              updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $status_field, value: { singleSelectOptionId: $status_value }}) { projectV2Item { id } }
+            }' -f project="$PROJECT_ID" -f item="$item_id" -f status_field="$STATUS_FIELD_ID" -f status_value="$DONE_OPTION_ID"
