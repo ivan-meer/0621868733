@@ -1,0 +1,20 @@
+[tool.poetry]
+name = "musicverse-celery-workers"
+version = "0.1.0"
+description = "Celery workers for background task processing in MusicVerse"
+authors = ["Jules <jules@example.com>"]
+readme = "README.md"
+
+[tool.poetry.dependencies]
+python = "^3.9"
+celery = "^5.4.0"
+redis = {extras = ["hiredis"], version = "^5.0.4"}
+python-dotenv = "^1.0.1"
+
+[tool.poetry.group.dev.dependencies]
+black = "^24.4.2"
+flake8 = "^7.0.0"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
